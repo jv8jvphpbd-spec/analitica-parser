@@ -1,0 +1,260 @@
+
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Analítica Lab Parser — Offline (v2 Debug)</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;background:#f8fafc;padding:18px}
+  .card{max-width:980px;margin:0 auto;background:white;padding:18px;border-radius:10px;box-shadow:0 6px 24px rgba(2,6,23,0.08)}
+  textarea{width:100%;height:240px;font-family:monospace;padding:10px;border-radius:8px;border:1px solid #ddd;resize:vertical}
+  button{padding:8px 12px;border-radius:8px;border:0;background:#0ea5e9;color:white;cursor:pointer}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .output{background:#0f172a;color:#e6eef8;padding:12px;border-radius:8px;margin-top:12px;white-space:pre-wrap;font-family:monospace}
+  label{display:inline-flex;align-items:center;gap:8px}
+  .muted{color:#475569;font-size:13px}
+  .status{margin-top:10px;padding:10px;background:#e6f7ff;border-radius:8px;color:#0369a1}
+  .hint{font-size:13px;color:#475569;margin-top:8px}
+  .debug{margin-top:8px;padding:10px;background:#fff7ed;border-radius:8px;color:#92400e;font-family:monospace;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Analítica Lab Parser — Offline (v2)</h1>
+  <p class="muted">Versión con mensajes de diagnóstico. Procesa localmente en el navegador.</p>
+
+  <textarea id="input" placeholder="Pega aquí el texto de la analítica..."></textarea>
+
+  <div class="controls">
+    <label><input id="anonymize" type="checkbox" checked> Eliminar identificadores</label>
+    <button id="parse">Parsear</button>
+    <button id="copy">Copiar texto</button>
+    <button id="download">Descargar JSON</button>
+    <button id="clear">Limpiar</button>
+  </div>
+
+  <div id="status" class="status">Estado: esperando acción</div>
+
+  <div id="output" class="output">Salida (pulsa "Parsear")</div>
+
+  <div id="debug" class="debug" style="display:none"></div>
+
+  <div class="hint">
+    Si <strong>no</strong> ves salida al pegar tu analítica:
+    <ol>
+      <li>Intenta abrir el archivo con otro navegador (Chrome o Firefox) — en Mac usa botón derecho → <em>Open With</em> → <em>Google Chrome</em>.</li>
+      <li>Si no quieres cambiar de navegador, guarda el archivo y ábrelo desde un servidor local: <em>Terminal</em> → navega a la carpeta y ejecuta <code>python3 -m http.server 8000</code>. Luego abre <code>http://localhost:8000/</code>.</li>
+      <li>Si no puedes ejecutar comandos, prueba copiar las primeras 20 líneas del informe aquí (elimina nombre/ID) y pégalas — yo ajustaré la detección.</li>
+    </ol>
+  </div>
+
+</div>
+
+<script>
+/* Simpler and more permissive parser with in-page debug info */
+function showStatus(s){ document.getElementById('status').textContent = 'Estado: ' + s; }
+function showDebug(s){ const d = document.getElementById('debug'); d.style.display = 'block'; d.textContent = s; }
+
+const SYN = {
+  'Glu': ['glucosa','glu'],
+  'Cr': ['creatinina','cr'],
+  'Filtrado': ['filtrado glomerular','egfr','filtrado'],
+  'U': ['urea',' u '],
+  'Na': ['sodio','\\bna\\b'],
+  'K': ['potasio','\\bk\\b'],
+  'Ca corregido': ['calcio (corregido','calcio corregido','ca corregido'],
+  'P': ['fósforo','fosforo','\\bp\\b'],
+  'Mg': ['magnesio','\\bmg\\b'],
+  'GOT': ['got','aspartato transaminasa','ast'],
+  'GPT': ['gpt','alanina transaminasa','alt'],
+  'LDH': ['ldh','lactato deshidrogenasa'],
+  'Bi': ['bilirrubina total','bilirrubina'],
+  'proBNP': ['nt-probnp','probnp','pro bnp','pro bnp'],
+  'PCR': ['proteína c reactiva','proteina c reactiva','pcr'],
+  'PCT': ['procalcitonina','pct'],
+  'Troponina': ['troponina'],
+  'TSH': ['tsh','tirotropina'],
+  'Hb1Ac': ['hemoglobina glicosilada','hba1c','hb1ac'],
+  'CT': ['colesterol total','ct'],
+  'LDL': ['ldl','colesterol ldl'],
+  'HDL': ['hdl','colesterol hdl','colesterol de hdl'],
+  'Lpa': ['lipoproteína \\(a\\)','lpa','lipoproteina \\(a\\)','lp\\(a\\)'],
+  'TG': ['triglicéridos','trigliceridos','tg'],
+  'IST': ['ist','índice de saturación','indice de saturacion'],
+  'Ferritina': ['ferritina'],
+  'Hb': ['s.r. hemoglobina','hemoglobina','\\bhb\\b'],
+  'Leucos': ['leucocitos','leucos','wbc'],
+  'N%': ['neutrófilos \\(|neutrofilos \\(|neutrofilos \\%','neutrofilos'],
+  'Plaq': ['plaquetas','plaq','s.p. plaquetas'],
+  'INR': ['inr'],
+  'TP': ['tiempo protrombina','tp\\b'],
+  'TTPa': ['ttpa','tiempo tromboplastina parcial activada','aptt']
+};
+
+const GROUPS = [
+  { key: 'Bq', items: ['Glu','Cr','Filtrado','U','Na','K','Ca corregido','P','Mg','GOT','GPT','LDH','Bi','proBNP','PCR','PCT'] },
+  { key: 'Troponina', items: ['Troponina'] },
+  { key: 'TSH_Hb1Ac', items: ['TSH','Hb1Ac'] },
+  { key: 'Lip', items: ['CT','LDL','HDL','Lpa','TG'] },
+  { key: 'Hierro', items: ['IST','Ferritina'] },
+  { key: 'Hemo', items: ['Hb','Leucos','N%','Plaq'] },
+  { key: 'Coag', items: ['INR','TP','TTPa'] }
+];
+
+function findNumber(s){
+  if(!s) return null;
+  const m = s.match(/([0-9]{1,3}(?:[\\.,][0-9]{3})*(?:[\\.,][0-9]+)?|[0-9]+(?:[\\.,][0-9]+)?)/);
+  if(!m) return null;
+  let v = m[0];
+  if(v.indexOf(',')!==-1 && v.indexOf('.')!==-1){
+    if(v.lastIndexOf(',')>v.lastIndexOf('.')) v = v.replace(/\\./g,'').replace(',','.');
+    else v = v.replace(/,/g,'');
+  } else if(v.indexOf(',')!==-1){
+    const after = v.split(',')[1]||'';
+    if(after.length<=2) v = v.replace(',','.');
+    else v = v.replace(/,/g,'');
+  }
+  return v;
+}
+
+function parse(raw, anonymize=true){
+  let text = raw;
+  if(anonymize){
+    text = text.replace(/Paciente:[^\\n\\r]*/gi,'');
+    text = text.replace(/Número:[^\\n\\r]*/gi,'');
+    text = text.replace(/Centro:[^\\n\\r]*/gi,'');
+    text = text.replace(/Nacido el:[^\\n\\r]*/gi,'');
+    text = text.replace(/Servicio:[^\\n\\r]*/gi,'');
+  }
+  const low = text.toLowerCase();
+  const found = {};
+  const debugLines = [];
+
+  for(const [canon, aliases] of Object.entries(SYN)){
+    // build a permissive regex: find any alias and capture up to 120 chars after
+    const pat = aliases.map(a=> '('+a+')').join('|');
+    const rx = new RegExp('(?:'+pat+')[^\\n\\r]{0,120}', 'i');
+    const m = low.match(rx);
+    if(m){
+      const frag = m[0];
+      debugLines.push(canon + ': fragment -> ' + frag.trim());
+      let num = findNumber(frag);
+      if(!num){
+        // try to search the next 20 chars after the match in original text
+        const idx = low.indexOf(frag);
+        const after = low.substr(idx + frag.length, 40);
+        const trySeg = frag + ' ' + after;
+        num = findNumber(trySeg);
+        if(num) debugLines.push(canon + ': found in next segment -> ' + num);
+      }
+      if(num) found[canon] = num;
+    }
+  }
+
+  // further heuristics for hematology counts (common patterns)
+  if(!found['Leucos']){
+    const m = low.match(/leucocitos[^\\n]{0,60}([0-9]{1,3}(?:[\\.,][0-9]+)?)(?=\\s*x10|\\s*x|\\s*\\b)/i);
+    if(m) { found['Leucos'] = findNumber(m[1]); debugLines.push('Leucos special: ' + m[0]); }
+    else {
+      const m2 = low.match(/leucocitos[^\\n\\r]*([0-9]{1,3}(?:[\\.,][0-9]+)?)\\s*x10\\^3/i);
+      if(m2){ found['Leucos'] = findNumber(m2[1]); debugLines.push('Leucos special2: ' + m2[0]); }
+    }
+  }
+
+  if(!found['Plaq']){
+    const m = low.match(/plaquetas[^\\n]{0,80}([0-9]{2,6}(?:[\\.,][0-9]+)?)/i);
+    if(m){ found['Plaq'] = findNumber(m[1]); debugLines.push('Plaq special: ' + m[0]); }
+  }
+
+  // Troponina loose capture
+  if(!found['Troponina']){
+    const t = low.match(/troponin[ai][^\\n\\r]{0,120}([0-9]{1,6}(?:[\\.,][0-9]+)?)/i);
+    if(t){ found['Troponina'] = findNumber(t[1]); debugLines.push('Troponina loose: ' + t[0]); }
+  }
+
+  return {found, debug: debugLines.join('\\n')};
+}
+
+function buildOutput(values){
+  const parts = [];
+  GROUPS.forEach(group=>{
+    const present = group.items.map(key=>{
+      if(values[key]!==undefined){
+        let v = values[key];
+        if(key === 'Leucos' || key === 'Plaq'){
+          const num = parseFloat(String(v).replace(',','.'));
+          if(!isNaN(num)){
+            let full;
+            if(num < 1000) full = Math.round(num * 1000);
+            else full = Math.round(num);
+            v = String(full).replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.');
+          }
+        }
+        return key + ' ' + v;
+      }
+      return null;
+    }).filter(x=>x!==null);
+
+    if(present.length>0){
+      if(group.key === 'TSH_Hb1Ac'){
+        parts.push('- TSH, Hb1Ac: ' + present.join(', '));
+      } else if(group.key === 'Troponina'){
+        parts.push('- Troponina: ' + present.join(', '));
+      } else {
+        parts.push('- ' + group.key + ': ' + present.join(', '));
+      }
+    }
+  });
+  return 'Analitica:\\n' + parts.join('\\n');
+}
+
+/* Event wiring */
+document.getElementById('parse').addEventListener('click', ()=>{
+  showStatus('parseando...');
+  const txt = document.getElementById('input').value;
+  const anon = document.getElementById('anonymize').checked;
+  if(!txt.trim()){ showStatus('No hay texto. Pega la analítica.'); return; }
+  try{
+    const res = parse(txt, anon);
+    if(Object.keys(res.found).length === 0){
+      showStatus('No se detectaron analitos. Muestra depuración abajo.');
+      showDebug(res.debug || 'No hay coincidencias. Pega las primeras 20 líneas para ayudar a ajustar.');
+    } else {
+      showStatus('Analítica parseada. ' + Object.keys(res.found).length + ' analitos detectados.');
+      document.getElementById('debug').style.display = 'none';
+    }
+    const out = buildOutput(res.found);
+    document.getElementById('output').textContent = out;
+    // keep JSON for download
+    document.getElementById('output').dataset.json = JSON.stringify(res.found, null, 2);
+  } catch(e){
+    showStatus('Error durante el parseo: ' + e.message);
+    showDebug(e.stack || String(e));
+  }
+});
+
+document.getElementById('copy').addEventListener('click', async ()=>{
+  const txt = document.getElementById('output').textContent || '';
+  if(!txt.trim()){ alert('Nada para copiar. Ejecuta Parsear primero.'); return; }
+  try{ await navigator.clipboard.writeText(txt); alert('Copiado.'); } catch(e){ alert('Error copiando.'); }
+});
+
+document.getElementById('download').addEventListener('click', ()=>{
+  const j = document.getElementById('output').dataset.json;
+  if(!j){ alert('Nada para descargar. Ejecuta Parsear primero.'); return; }
+  const blob = new Blob([j], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = 'analitica.json'; a.click(); URL.revokeObjectURL(url);
+});
+
+document.getElementById('clear').addEventListener('click', ()=>{
+  document.getElementById('input').value = '';
+  document.getElementById('output').textContent = 'Salida (pulsa \"Parsear\")';
+  document.getElementById('output').dataset.json = '';
+  document.getElementById('debug').style.display = 'none';
+  showStatus('esperando acción');
+});
+</script>
+</body>
+</html>

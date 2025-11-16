@@ -1,0 +1,274 @@
+
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Analítica Lab Parser - Offline</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial; background:#f3f4f6; padding:20px}
+  .container{max-width:900px;margin:0 auto;background:#fff;padding:20px;border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,0.06)}
+  textarea{width:100%;height:260px;font-family:monospace;padding:10px;border-radius:8px;border:1px solid #ddd}
+  button{padding:8px 12px;border-radius:8px;border:0;background:#0ea5e9;color:white;cursor:pointer}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .output{background:#f8fafc;padding:12px;border-radius:8px;margin-top:12px;white-space:pre-wrap;font-family:monospace}
+  label{display:inline-flex;align-items:center;gap:8px}
+  .muted{color:#6b7280;font-size:13px}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Analítica Lab Parser — Offline</h1>
+  <p class="muted">Pega aquí el texto copiado del PDF o HTML. El procesamiento se ejecuta <strong>localmente</strong> en tu navegador. No necesita internet.</p>
+
+  <textarea id="input" placeholder="Pega el texto de la analítica aquí..."></textarea>
+
+  <div class="controls">
+    <label><input id="anonymize" type="checkbox" checked> Eliminar identificadores (Paciente, Número, Centro...)</label>
+    <button id="parse">Parsear</button>
+    <button id="copy">Copiar texto</button>
+    <button id="download">Descargar JSON</button>
+    <button id="clear">Limpiar</button>
+  </div>
+
+  <div class="output" id="output">Salida (pulsa "Parsear")</div>
+
+  <div style="margin-top:12px;font-size:13px;color:#374151">
+    <strong>Formato de salida:</strong> exactamente como solicitaste — ejemplo:
+    <pre class="muted">Analitica:
+- Bq: Glu 103, Cr 0.81, Filtrado 90, U 36, Na 138, K 4.2, Ca corregido 9.7, P 2.1, Mg, GOT 31, GPT 17, LDH 180, Bi 1.13, proBNP, PCR 169.1, PCT.
+- Troponina: 1725.50
+- TSH, Hb1Ac: TSH 0.70, Hb1Ac 5.5
+- Lip: CT 158, LDL 82, HDL 59, Lpa 25.4, TG 85
+- Hierro:
+- Hemo: Hb 12.7, Leucos 8.260, N% 71.20, Plaq 154.000
+- Coag:
+    </pre>
+  </div>
+
+  <div style="margin-top:10px;font-size:12px;color:#6b7280">
+    Seguridad: el archivo no envía datos fuera del navegador. Para máxima privacidad guárdalo y ábrelo en la estación clínica sin conexión o sirve el archivo desde un servidor interno.
+  </div>
+</div>
+
+<script>
+// ======= Configuración de sinónimos y grupos (editable) =========
+const SYNONYMS = {
+  'Glu': ['glucosa','glu'],
+  'Cr': ['creatinina','cr'],
+  'Filtrado': ['filtrado glomerular','egfr','filtrado'],
+  'U': ['urea',' u '],
+  'Na': ['sodio','na\\b'],
+  'K': ['potasio','k\\b'],
+  'Ca corregido': ['calcio (corregido','calcio corregido','ca corregido'],
+  'P': ['fósforo','fosforo','\\bp\\b'],
+  'Mg': ['magnesio','mg\\b'],
+  'GOT': ['got','aspartato transaminasa','ast'],
+  'GPT': ['gpt','alanina transaminasa','alt'],
+  'LDH': ['ldh','lactato deshidrogenasa'],
+  'Bi': ['bilirrubina total','bilirrubina'],
+  'proBNP': ['nt-probnp','nt-probnp','probnp','pro bnp','proBNP'],
+  'PCR': ['proteína c reactiva','proteina c reactiva','pcr'],
+  'PCT': ['procalcitonina','pct'],
+  'Troponina': ['troponina'],
+  'TSH': ['tsh','tirotropina'],
+  'Hb1Ac': ['hemoglobina glicosilada','hba1c','hb1ac'],
+  'CT': ['colesterol total','ct'],
+  'LDL': ['ldl','colesterol ldl'],
+  'HDL': ['hdl','colesterol hdl','colesterol de hdl'],
+  'Lpa': ['lipoproteína \\(a\\)','lpa','lipoproteina \\(a\\)','lp\\(a\\)'],
+  'TG': ['triglicéridos','trigliceridos','tg'],
+  'IST': ['ist','índice de saturación','indice de saturacion'],
+  'Ferritina': ['ferritina'],
+  'Hb': ['hemoglobina','s.r. hemoglobina','\\bhb\\b'],
+  'Leucos': ['leucocitos','leucos','wbc'],
+  'N%': ['neutrófilos \\(|neutrofilos \\(|neutrofilos \\%','neutrofilos','neutrófilos'],
+  'Plaq': ['plaquetas','plaq','s.p. plaquetas'],
+  'INR': ['inr'],
+  'TP': ['tiempo protrombina','tp\\b'],
+  'TTPa': ['ttpa','tiempo tromboplastina parcial activada','aptt','aPTT']
+};
+
+const GROUPS = [
+  { key: 'Bq', items: ['Glu','Cr','Filtrado','U','Na','K','Ca corregido','P','Mg','GOT','GPT','LDH','Bi','proBNP','PCR','PCT'] },
+  { key: 'Troponina', items: ['Troponina'] },
+  { key: 'TSH_Hb1Ac', items: ['TSH','Hb1Ac'] },
+  { key: 'Lip', items: ['CT','LDL','HDL','Lpa','TG'] },
+  { key: 'Hierro', items: ['IST','Ferritina'] },
+  { key: 'Hemo', items: ['Hb','Leucos','N%','Plaq'] },
+  { key: 'Coag', items: ['INR','TP','TTPa'] }
+];
+
+// ======= Funciones utilitarias ========
+function escapeRx(s){ return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'); }
+
+function findNumberToken(segment){
+  // find a numeric token example: 1725.50 or 8.26 or 154
+  const m = segment.match(/([0-9]{1,3}(?:[\\.,][0-9]{3})*(?:[\\.,][0-9]+)?|[0-9]+(?:[\\.,][0-9]+)?)/);
+  if(!m) return null;
+  let v = m[0];
+  // handle comma/dot logic similar to server code
+  if(v.indexOf(',')!==-1 && v.indexOf('.')!==-1){
+    if(v.lastIndexOf(',')>v.lastIndexOf('.')) v = v.replace(/\\./g,'').replace(',','.');
+    else v = v.replace(/,/g,'');
+  } else if(v.indexOf(',')!==-1){
+    const after = v.split(',')[1]||'';
+    if(after.length<=2) v = v.replace(',','.');
+    else v = v.replace(/,/g,'');
+  }
+  return v;
+}
+
+function parseText(raw, anonymize=true){
+  let text = raw;
+  if(anonymize){
+    text = text.replace(/Paciente:[^\\n\\r]*/gi,'');
+    text = text.replace(/Número:[^\\n\\r]*/gi,'');
+    text = text.replace(/Centro:[^\\n\\r]*/gi,'');
+    text = text.replace(/Nacido el:[^\\n\\r]*/gi,'');
+    text = text.replace(/Servicio:[^\\n\\r]*/gi,'');
+  }
+  const lowercase = text.toLowerCase();
+
+  const values = {};
+
+  // Pre-scan using synonyms
+  for(const [canon, aliases] of Object.entries(SYNONYMS)){
+    const pat = aliases.map(a=> '('+a+')' ).join('|');
+    const rx = new RegExp('(?:'+pat+')[^\\n\\r]{0,80}', 'i');
+    const m = lowercase.match(rx);
+    if(m){
+      // from the matched fragment, try to extract number
+      const frag = m[0];
+      const num = findNumberToken(frag);
+      if(num) values[canon] = num;
+      else {
+        // also try following text after match (same line)
+        const lineRx = new RegExp('(?:'+pat+')[^\\n\\r]{0,120}', 'i');
+        const m2 = lowercase.match(lineRx);
+        if(m2){
+          const n2 = findNumberToken(m2[0]);
+          if(n2) values[canon] = n2;
+        }
+      }
+    }
+  }
+
+  // Dedicated captures for structured lines (filtrado CKD-EPI)
+  const fg = lowercase.match(/filtrado glomerular[\\s\\S]{0,80}?([0-9]{1,3}(?:[\\.,][0-9]+)?)/i);
+  if(fg) values['Filtrado'] = findNumberToken(fg[1]);
+
+  // Hematologia: specific patterns for counts
+  if(!values['Hb']){
+    const m = lowercase.match(/s\\.r\\. hemoglobina[^0-9]{0,20}([0-9]{1,3}(?:[\\.,][0-9]+)?)/i) || lowercase.match(/hemoglobina[^0-9]{0,20}([0-9]{1,3}(?:[\\.,][0-9]+)?)/i);
+    if(m) values['Hb'] = findNumberToken(m[1]);
+  }
+  if(!values['Leucos']){
+    const m = lowercase.match(/leucocitos[^\n]{0,40}([0-9]{1,3}(?:[\\.,][0-9]+)?)(?=\\s*x10|\\s*x|\\s*\\b)/i);
+    if(m) values['Leucos'] = findNumberToken(m[1]);
+    else {
+      const m2 = lowercase.match(/leucocitos[^\\n\\r]*([0-9]{1,3}(?:[\\.,][0-9]+)?)\\s*x10\\^3/i);
+      if(m2) values['Leucos'] = findNumberToken(m2[1]);
+    }
+  }
+  if(!values['N%']){
+    const m = lowercase.match(/neutrofilos[^%\\n\\r]{0,20}([0-9]{1,2}(?:[\\.,][0-9]+)?)\\s*%/i);
+    if(m) values['N%'] = findNumberToken(m[1]);
+  }
+  if(!values['Plaq']){
+    const m = lowercase.match(/plaquetas[^\n]{0,40}([0-9]{2,6}(?:[\\.,][0-9]+)?)/i);
+    if(m) values['Plaq'] = findNumberToken(m[1]);
+  }
+
+  // Troponina loose capture
+  if(!values['Troponina']){
+    const t = lowercase.match(/troponin[ai][^\\n\\r]{0,80}([0-9]{1,6}(?:[\\.,][0-9]+)?)/i);
+    if(t) values['Troponina'] = findNumberToken(t[1]);
+  }
+
+  return values;
+}
+
+// ====== Formatting rules to produce exact user format (no refs, no units) =========
+function buildOutput(values){
+  const parts = [];
+  GROUPS.forEach(group=>{
+    const present = group.items.map(key=>{
+      if(values[key]!==undefined){
+        let v = values[key];
+        // Custom formatting: Leucos and Plaq should be shown expanded and with thousands '.' separator
+        if(key === 'Leucos' || key === 'Plaq'){
+          const num = parseFloat(String(v).replace(',', '.'));
+          if(!isNaN(num)){
+            // assume original is in x10^3 for Leucos or in x10^3 for Plaq? We'll convert as user requested:
+            // If value < 1000 -> treat as thousands (8.26 -> 8260). If value >= 1000 already, keep.
+            let full;
+            if(num < 1000) full = Math.round(num * 1000);
+            else full = Math.round(num);
+            // format with dot thousands separator to 3 digits groups
+            v = String(full).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+          }
+        }
+        // Remove trailing zeros in decimals except keep as user example (e.g. 1725.50 kept)
+        // But we'll preserve original numeric string if it contains a decimal point
+        return key + ' ' + v;
+      }
+      return null;
+    }).filter(x=>x!==null);
+
+    if(present.length>0){
+      if(group.key === 'TSH_Hb1Ac'){
+        parts.push('- TSH, Hb1Ac: ' + present.join(', '));
+      } else if(group.key === 'Troponina'){
+        parts.push('- Troponina: ' + present.join(', '));
+      } else {
+        parts.push('- ' + group.key + ': ' + present.join(', '));
+      }
+    }
+  });
+
+  return 'Analitica:\\n' + parts.join('\\n');
+}
+
+// ===== Event handlers =====
+document.getElementById('parse').addEventListener('click', ()=>{
+  const txt = document.getElementById('input').value;
+  const anon = document.getElementById('anonymize').checked;
+  if(!txt.trim()){ document.getElementById('output').textContent = 'No hay texto. Pega la analítica.'; return; }
+  const vals = parseText(txt, anon);
+  const out = buildOutput(vals);
+  document.getElementById('output').textContent = out;
+  // store last parsed as JSON in data attribute for download/copy
+  document.getElementById('output').dataset.json = JSON.stringify(vals, null, 2);
+});
+
+document.getElementById('copy').addEventListener('click', async ()=>{
+  const outEl = document.getElementById('output');
+  const txt = outEl.textContent || '';
+  if(!txt) { alert('Nada para copiar. Ejecuta \"Parsear\" primero.'); return; }
+  try {
+    await navigator.clipboard.writeText(txt);
+    alert('Texto copiado al portapapeles.');
+  } catch(e){ alert('Error copiando al portapapeles.'); }
+});
+
+document.getElementById('download').addEventListener('click', ()=>{
+  const outEl = document.getElementById('output');
+  const j = outEl.dataset.json;
+  if(!j){ alert('Nada para descargar. Ejecuta \"Parsear\" primero.'); return; }
+  const blob = new Blob([j], {type: 'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'analitica.json'; a.click();
+  URL.revokeObjectURL(url);
+});
+
+document.getElementById('clear').addEventListener('click', ()=>{
+  document.getElementById('input').value = '';
+  document.getElementById('output').textContent = 'Salida (pulsa \"Parsear\")';
+  delete document.getElementById('output').dataset.json;
+});
+
+</script>
+</body>
+</html>
